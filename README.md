@@ -2,6 +2,10 @@
 
 # Laravel Go ZapSign
 
+[![Release](https://img.shields.io/github/v/release/jeffersongoncalves/laravel-go-zapsign?style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-zapsign/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-zapsign/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-zapsign/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-zapsign?style=flat-square)](LICENSE.md)
+
 [ZapSign](https://zapsign.com.br) (Brazilian e-signature) REST client for [Laravel for Go](https://laravel.com/go). It covers:
 
 - documents, created directly or from templates, in sync or async mode
