@@ -1,6 +1,7 @@
 // Package zapsign is a ZapSign (Brazilian e-signature) REST client for Laravel for Go: documents
 // (direct or from templates, sync or async), extra documents, signers, signature placement,
-// batch signing and cancellation, plus webhook secret verification.
+// batch signing and cancellation. It also keeps documents and signers in the database, with queued
+// jobs to create and sync them and a webhook route that updates them.
 package zapsign
 
 import (
@@ -14,7 +15,10 @@ import (
 	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/httpclient"
+	"go.laravel.com/routing"
+	"go.laravel.com/schedule"
 )
 
 // Object is a JSON object.
@@ -26,11 +30,28 @@ type Config struct {
 	URL           string // ZAPSIGN_URL, default https://api.zapsign.com.br (sandbox: https://sandbox.api.zapsign.com.br)
 	WebhookSecret string // ZAPSIGN_WEBHOOK_SECRET, sent by ZapSign in WebhookHeader
 	WebhookHeader string // ZAPSIGN_WEBHOOK_HEADER, default X-ZapSign-Secret
+	// WebhookPath (ZAPSIGN_WEBHOOK_PATH), default zapsign/webhook. The route needs WebhookSecret;
+	// an empty path leaves it out.
+	WebhookPath string
+	// WebhookPruneAfterDays (ZAPSIGN_WEBHOOK_PRUNE_AFTER_DAYS), default 30.
+	WebhookPruneAfterDays int
+	// RateLimit (ZAPSIGN_RATE_LIMIT_MAX_ATTEMPTS), default 500: requests per minute of the
+	// package's jobs, counted in the default cache store. 0 turns it off.
+	RateLimit int
+	// FilesDisk (ZAPSIGN_FILES_DISK) is where a webhook-signed document's PDF is copied, under
+	// FilesDirectory (ZAPSIGN_FILES_DIRECTORY, default zapsign). Empty keeps no copy.
+	FilesDisk      string
+	FilesDirectory string
+	// QueueConnection (ZAPSIGN_QUEUE_CONNECTION) and Queue (ZAPSIGN_QUEUE) are where the package's
+	// jobs go; empty for the app's defaults.
+	QueueConnection string
+	Queue           string
 }
 
 // DefaultConfig is the config without env vars.
 func DefaultConfig() Config {
-	return Config{URL: "https://api.zapsign.com.br", WebhookHeader: "X-ZapSign-Secret"}
+	return Config{URL: "https://api.zapsign.com.br", WebhookHeader: "X-ZapSign-Secret", WebhookPath: "zapsign/webhook",
+		WebhookPruneAfterDays: 30, RateLimit: 500, FilesDirectory: "zapsign"}
 }
 
 // ErrMissingToken is returned when ZAPSIGN_TOKEN is empty.
@@ -91,7 +112,9 @@ func WithConfig(cfg Config) *ZapSign {
 	return &ZapSign{config: cfg}
 }
 
-// Register reads ZAPSIGN_* and installs the client.
+// Register reads ZAPSIGN_* and installs the client, the migration and the jobs. With a webhook
+// secret it also adds the webhook route (no middleware group, named zapsign.webhook) and the daily
+// prune of old calls.
 func (z *ZapSign) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := DefaultConfig()
@@ -99,11 +122,31 @@ func (z *ZapSign) Register(app *laravel.Registrar) error {
 	cfg.URL = env.String("ZAPSIGN_URL", cfg.URL)
 	cfg.WebhookSecret = env.String("ZAPSIGN_WEBHOOK_SECRET", "")
 	cfg.WebhookHeader = env.String("ZAPSIGN_WEBHOOK_HEADER", cfg.WebhookHeader)
+	cfg.WebhookPath = env.String("ZAPSIGN_WEBHOOK_PATH", cfg.WebhookPath)
+	cfg.WebhookPruneAfterDays = env.Int("ZAPSIGN_WEBHOOK_PRUNE_AFTER_DAYS", cfg.WebhookPruneAfterDays)
+	cfg.RateLimit = env.Int("ZAPSIGN_RATE_LIMIT_MAX_ATTEMPTS", cfg.RateLimit)
+	cfg.FilesDisk = env.String("ZAPSIGN_FILES_DISK", "")
+	cfg.FilesDirectory = env.String("ZAPSIGN_FILES_DIRECTORY", cfg.FilesDirectory)
+	cfg.QueueConnection = env.String("ZAPSIGN_QUEUE_CONNECTION", "")
+	cfg.Queue = env.String("ZAPSIGN_QUEUE", "")
 	for _, configure := range z.configure {
 		configure(&cfg)
 	}
 	z.config = cfg
 	app.Services(z)
+	app.Migrations(Migrations...)
+	app.Jobs(CreateDocument{}, SyncDocument{}, StoreSignedFile{}, ProcessWebhookCall{})
+	if webhook := strings.Trim(cfg.WebhookPath, "/"); cfg.WebhookSecret != "" && webhook != "" {
+		app.Bare(func(route *routing.Router, _ *config.Config) {
+			route.Post("/"+webhook, z.receive).Name("zapsign.webhook")
+		})
+		app.Schedule(func(_ context.Context, s *schedule.Schedule) {
+			s.Call("zapsign:prune-webhook-calls", func(ctx context.Context) error {
+				_, err := PruneWebhookCalls(ctx)
+				return err
+			}).Daily()
+		})
+	}
 	return nil
 }
 
@@ -249,7 +292,8 @@ func (z *ZapSign) WebhookHeader() string {
 	return z.config.WebhookHeader
 }
 
-// WebhookEvent is a decoded webhook payload.
+// WebhookEvent is a decoded webhook payload. [ProcessWebhookCall] dispatches it as an event, once
+// the stored document is up to date.
 type WebhookEvent struct {
 	Payload Object
 }
